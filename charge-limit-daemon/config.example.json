@@ -1,0 +1,26 @@
+{
+  "boostExpireHour": 6,
+  "leaveDebounceConnectedSeconds": 15,
+  "leaveDebounceDisconnectedSeconds": 120,
+  "notifyOnSwitch": true,
+  "officeRules": {
+    "displays": [
+      {
+        "label": "公司外接显示器示例",
+        "productName": "U2720Q",
+        "serial": "YOUR_DISPLAY_SERIAL"
+      }
+    ],
+    "gateways": [
+      {
+        "label": "公司路由器网关示例",
+        "ip": "192.168.1.1",
+        "mac": "aa:bb:cc:dd:ee:ff"
+      }
+    ]
+  },
+  "recheckAfterPowerConnectSeconds": 5,
+  "recheckAfterWakeSeconds": 8,
+  "shortcut100": "充电至100%",
+  "shortcut80": "充电上限80%"
+}

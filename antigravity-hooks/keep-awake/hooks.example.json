@@ -1,0 +1,19 @@
+{
+  "keep-awake-while-running": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "/usr/bin/python3 ./scripts/keep-awake-hook.py",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/usr/bin/python3 ./scripts/keep-awake-hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

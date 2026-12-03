@@ -1,0 +1,6 @@
+{
+  "target_app": "Reminders",
+  "keycode": 49,
+  "modifiers": 2048,
+  "hide_from_dock": true
+}

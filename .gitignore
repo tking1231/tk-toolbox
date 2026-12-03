@@ -1,0 +1,29 @@
+# macOS & 系统文件
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# 日志与运行态文件
+*.log
+*.pid
+*.lock
+state.json
+override.json
+
+# 个人隐私配置（避免误传本机规则或目录清单）
+config.json
+sources.txt
+.env
+.env.*
+
+# 构建产物与临时生成物
+build/
+*.app/
+*.icns
+*.shortcut
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
