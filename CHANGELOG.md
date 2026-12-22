@@ -2,6 +2,16 @@
 
 本仓库采用统一版本号管理，记录所有工具的新增、优化与修复。
 
+## [v1.1.0] - 2026-12-22
+
+### 新增工具
+- 新增 [`power-guard/`](./power-guard)：免 `sudo` 的 macOS 菜单栏实时功耗监控与异常耗电守护工具（支持 AppleSMC 整机功耗与双风扇转速读取、进程树真实瓦数/GPU/唤醒排行、双轨异常耗电检测、置顶浮动告警与安全终止、电池会话历史统计）。
+
+### 已有工具升级
+- 升级 [`dock-toggle/`](./dock-toggle)：新增「平时静默，双击可控」原生状态控制面板（`StatusWindowController.swift`），支持查看状态、引导权限、开关开机自启、暂停/恢复与重启监听、打开日志及退出；LaunchAgent 改用 `--background` 静默自启，并支持动态生成应用图标。
+- 升级 [`charge-limit-daemon/`](./charge-limit-daemon)：新增系统休眠 / 熄屏 / 暗唤醒（Dark Wake）期间防误判保护（亮屏唤醒后再复核）与外接显示器热插拔 `0.8s` 防抖逻辑。
+- 升级 [`antigravity-hooks/project-sync/`](./antigravity-hooks/project-sync)：全面适配 macOS / Windows 跨平台运行，新增工作区之外 WPS/Office 文档防撞锁、256K 上下文水位提醒（提示 `/compact`）、多窗口 `overview` 全盘进度快照命令与子代理会话识别优化。
+
 ## [v1.0.0] - 2026-12-03
 
 ### 首发收录（8 个小工具）

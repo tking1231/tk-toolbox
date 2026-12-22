@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Antigravity 跨窗口对话同步 + 多窗口/WPS 文件防撞与自动备份引擎。"""
+"""Antigravity 跨窗口对话同步 + 多窗口/WPS 文件防撞与自动备份引擎（跨平台 Windows/macOS 适配版）。"""
 
 import argparse
 from contextlib import contextmanager
 from datetime import datetime
-import fcntl
 import hashlib
 import json
 import os
@@ -19,6 +18,14 @@ import tempfile
 import time
 import urllib.parse
 
+IS_WIN = os.name == "nt"
+
+if IS_WIN:
+    import ctypes
+    import msvcrt
+else:
+    import fcntl
+
 DB_PATH = Path.home() / ".gemini" / "antigravity" / "conversation_summaries.db"
 BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
 
@@ -26,17 +33,83 @@ LOCK_TTL_SECONDS = 180
 MAX_UNDO_PER_FILE = 15
 MAX_UNDO_WS_BYTES = 300 * 1024 * 1024
 SCHEMA_VER = 5
-MAX_INJECT_CHARS = 1600
+MAX_PEERS_INJECT = 5
+MAX_INJECT_CHARS = 3200
+CTX_REMIND_THRESHOLD = 256000
 
-EXCLUDED_ROOTS = {
-    os.path.realpath(os.path.expanduser("~")),
-    os.path.realpath(os.path.expanduser("~/Desktop")),
-    os.path.realpath(os.path.expanduser("~/Downloads")),
-    os.path.realpath(os.path.expanduser("~/Documents")),
-    os.path.realpath("/tmp"),
-    os.path.realpath("/private/tmp"),
-    "/",
-}
+
+def configure_stdio_utf8() -> None:
+    """强制标准输入输出使用 UTF-8，避免中文 Windows 控制台 GBK 报错或乱码。"""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def uri_to_local_path(raw: str) -> str:
+    """将 file:// URI（含 Windows file:///C:/... 与 UNC 路径）转为本地路径。"""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if s.lower().startswith("file://"):
+        parsed = urllib.parse.urlparse(s)
+        path_part = urllib.parse.unquote(parsed.path or "")
+        netloc = urllib.parse.unquote(parsed.netloc or "")
+        if IS_WIN:
+            if netloc and netloc.lower() != "localhost":
+                s = f"\\\\{netloc}{path_part.replace('/', os.sep)}"
+            else:
+                # Windows 下 file:///C:/foo -> parsed.path 为 /C:/foo
+                if len(path_part) >= 3 and path_part[0] == "/" and path_part[2] == ":":
+                    path_part = path_part[1:]
+                s = path_part.replace("/", os.sep)
+        else:
+            s = path_part
+    return s
+
+
+def norm_path_key(raw: str) -> str:
+    """返回跨函数一致的标准化路径键（Windows 上统一 realpath + normcase）。"""
+    local = uri_to_local_path(raw)
+    if not local:
+        return ""
+    try:
+        rp = os.path.realpath(local)
+    except OSError:
+        rp = local
+    return os.path.normcase(rp) if IS_WIN else rp
+
+
+def _build_excluded_roots() -> set:
+    candidates = [
+        os.path.expanduser("~"),
+        os.path.expanduser("~/Desktop"),
+        os.path.expanduser("~/Downloads"),
+        os.path.expanduser("~/Documents"),
+        tempfile.gettempdir(),
+    ]
+    if IS_WIN:
+        if os.path.exists(r"D:\Documents"):
+            candidates.append(r"D:\Documents")
+    else:
+        candidates.extend(
+            [
+                "/tmp",
+                "/private/tmp",
+                "/",
+            ]
+        )
+    out = set()
+    for p in candidates:
+        nk = norm_path_key(p)
+        if nk:
+            out.add(nk)
+    return out
+
+
+EXCLUDED_ROOTS = _build_excluded_roots()
 
 EDIT_TOOL_NAMES = {
     "write_file",
@@ -73,70 +146,133 @@ HELPER_PROCESS_NAMES = {
     "wpslaunchhelper",
     "wpsfindermenu",
     "wpscloudsvr",
+    "wpscloudsvr.exe",
+    "wpscenter.exe",
+    "wpsnotify.exe",
+    "wpsupdate",
+    "wpsupdate.exe",
+    "ksolaunch.exe",
     "quicklook",
     "qlmanage",
     "quicklookuiservice",
-    "wpsupdate",
 }
 
-ACTIVE_OFFICE_PROCESSES = (
-    "wpsoffice",
-    "microsoft word",
-    "microsoft excel",
-    "microsoft powerpoint",
-    "soffice",
-    "libreoffice",
-)
+if IS_WIN:
+    ACTIVE_OFFICE_PROCESSES = {
+        "wps.exe",
+        "et.exe",
+        "wpp.exe",
+        "wpsoffice.exe",
+        "winword.exe",
+        "excel.exe",
+        "powerpnt.exe",
+        "soffice.bin",
+        "soffice.exe",
+    }
+else:
+    ACTIVE_OFFICE_PROCESSES = (
+        "wpsoffice",
+        "microsoft word",
+        "microsoft excel",
+        "microsoft powerpoint",
+        "soffice",
+        "libreoffice",
+    )
 
 CMD_WRITE_RE = re.compile(
-    r"(?:>>?|(?<!\S)(?:python3?|perl|ruby|node|mv|cp|rm|tee|touch|soffice|libreoffice)\b|\bsed\s+-i)"
+    r"(?:>>?|(?<!\S)(?:python3?|py|perl|ruby|node|powershell|pwsh|mv|cp|rm|tee|touch|soffice|libreoffice|set-content|out-file|add-content|copy-item|move-item|remove-item|del|copy|move|ren)\b|\bsed\s+-i)",
+    re.IGNORECASE,
 )
 
-SCRIPT_EXTS = {".py", ".sh", ".zsh", ".bash", ".js", ".mjs", ".ts"}
+SCRIPT_EXTS = {".py", ".sh", ".zsh", ".bash", ".js", ".mjs", ".ts", ".ps1", ".bat", ".cmd"}
 
 SCRIPT_WRITE_RE = re.compile(
-    r"(?:\.save\s*\(|\.write(?:_text|_bytes|lines)?\s*\(|open\s*\([^)]*[\"'][wxa+]|ZipFile\s*\([^)]*[\"'][wa]|to_excel|to_csv|to_parquet|shutil\.(?:copy|move|rmtree)|os\.(?:replace|rename|remove|unlink)|\.unlink\s*\(|soffice|libreoffice|>>?|\bsed\s+-i|\b(?:mv|cp|rm)\s+)"
+    r"(?:\.save\s*\(|\.write(?:_text|_bytes|lines)?\s*\(|open\s*\([^)]*[\"'][wxa+]|ZipFile\s*\([^)]*[\"'][wa]|to_excel|to_csv|to_parquet|shutil\.(?:copy|move|rmtree)|os\.(?:replace|rename|remove|unlink)|\.unlink\s*\(|soffice|libreoffice|>>?|\bsed\s+-i|\b(?:mv|cp|rm)\s+|set-content|out-file|add-content|copy-item|move-item|remove-item)",
+    re.IGNORECASE,
 )
 
 INLINE_OR_DIRECT_WRITE_RE = re.compile(
-    r"(?:>>?|(?<!\S)(?:mv|cp|rm|tee|touch|soffice|libreoffice)\b|\bsed\s+-i|(?<!\S)-(?:c|e)\b)"
+    r"(?:>>?|(?<!\S)(?:mv|cp|rm|tee|touch|soffice|libreoffice|set-content|out-file|add-content|copy-item|move-item|remove-item)\b|\bsed\s+-i|(?<!\S)-(?:c|e)\b)",
+    re.IGNORECASE,
 )
+
+
+def _ensure_dir_private(path: Path) -> None:
+    if IS_WIN:
+        path.mkdir(parents=True, exist_ok=True)
+    else:
+        path.mkdir(parents=True, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
 
 
 def get_state_root() -> Path:
     env_dir = os.environ.get("AGY_SYNC_STATE_DIR", "").strip()
-    root = Path(env_dir) if env_dir else (Path.home() / "Library" / "Application Support" / "agy-project-sync")
-    root.mkdir(parents=True, mode=0o700, exist_ok=True)
-    try:
-        os.chmod(root, 0o700)
-    except OSError:
-        pass
+    if env_dir:
+        root = Path(env_dir)
+    elif IS_WIN:
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        root = Path(local_app) / "agy-project-sync"
+    else:
+        root = Path.home() / "Library" / "Application Support" / "agy-project-sync"
+    _ensure_dir_private(root)
     return root
 
 
 def get_ws_state_dir(real_ws: str) -> Path:
-    ws_hash = hashlib.sha256(real_ws.encode("utf-8")).hexdigest()[:16]
+    ws_key = norm_path_key(real_ws) or real_ws
+    ws_hash = hashlib.sha256(ws_key.encode("utf-8")).hexdigest()[:16]
     ws_dir = get_state_root() / ws_hash
-    ws_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-    try:
-        os.chmod(ws_dir, 0o700)
-    except OSError:
-        pass
+    _ensure_dir_private(ws_dir)
     return ws_dir
 
 
 @contextmanager
 def file_lock(lock_path: Path):
-    lock_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
+    _ensure_dir_private(lock_path.parent)
+    if IS_WIN:
+        f = open(str(lock_path), "a+b")
+        locked = False
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                f.write(b"0")
+                f.flush()
+            deadline = time.monotonic() + 8.0
+            while True:
+                try:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+            yield
         finally:
-            os.close(fd)
+            if locked:
+                try:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            try:
+                f.close()
+            except OSError:
+                pass
+    else:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
 
 def read_json(path: Path, default):
@@ -151,7 +287,7 @@ def read_json(path: Path, default):
 
 
 def write_json_atomic(path: Path, data) -> None:
-    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    _ensure_dir_private(path.parent)
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -165,8 +301,19 @@ def write_json_atomic(path: Path, data) -> None:
             tmp_path = tf.name
             json.dump(data, tf, ensure_ascii=False, indent=2)
             tf.flush()
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, str(path))
+        if not IS_WIN:
+            os.chmod(tmp_path, 0o600)
+        last_err = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, str(path))
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.03 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
     except Exception:
         if tmp_path:
             try:
@@ -185,10 +332,11 @@ def resolve_workspace(payload: dict) -> str:
         raw = str(payload.get("cwd") or "").strip()
     if not raw:
         return ""
-    if raw.startswith("file://"):
-        raw = urllib.parse.unquote(raw[len("file://"):])
+    local = uri_to_local_path(raw)
+    if not local:
+        return ""
     try:
-        return os.path.realpath(raw)
+        return os.path.realpath(local)
     except OSError:
         return ""
 
@@ -207,22 +355,28 @@ def load_config() -> dict:
 
 
 def is_excluded_workspace(real_ws: str) -> bool:
-    if not real_ws or real_ws in EXCLUDED_ROOTS:
+    ws_key = norm_path_key(real_ws)
+    if not ws_key or ws_key in EXCLUDED_ROOTS:
         return True
+    try:
+        p_ws = Path(ws_key)
+        if p_ws.parent == p_ws:
+            return True
+    except Exception:
+        pass
     cfg = load_config()
     for p in cfg.get("muted_dirs", []):
-        try:
-            if real_ws == os.path.realpath(str(p)):
-                return True
-        except OSError:
-            pass
+        pk = norm_path_key(str(p))
+        if pk and ws_key == pk:
+            return True
     for p in cfg.get("muted_recursive_dirs", []):
-        try:
-            mp = os.path.realpath(str(p))
-            if real_ws == mp or real_ws.startswith(mp.rstrip("/") + os.sep):
-                return True
-        except OSError:
-            pass
+        mp = norm_path_key(str(p))
+        if mp:
+            try:
+                if os.path.commonpath([ws_key, mp]) == mp:
+                    return True
+            except ValueError:
+                pass
     return False
 
 
@@ -237,14 +391,9 @@ def parse_workspace_uris(raw_uris: str) -> list:
     except Exception:
         return []
     for item in items:
-        s = str(item or "").strip()
-        if s.startswith("file://"):
-            s = urllib.parse.unquote(s[len("file://"):])
-        if s:
-            try:
-                out.append(os.path.realpath(s))
-            except OSError:
-                pass
+        nk = norm_path_key(str(item or ""))
+        if nk:
+            out.append(nk)
     return out
 
 
@@ -259,12 +408,13 @@ def parse_iso_ts(raw_ts: str) -> float:
 
 
 def open_db_readonly():
+    db_uri = DB_PATH.resolve().as_uri()
     try:
-        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.0)
+        conn = sqlite3.connect(f"{db_uri}?mode=ro", uri=True, timeout=1.0)
         conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
         return conn
     except sqlite3.OperationalError:
-        return sqlite3.connect(f"file:{DB_PATH}?mode=ro&immutable=1", uri=True, timeout=1.0)
+        return sqlite3.connect(f"{db_uri}?mode=ro&immutable=1", uri=True, timeout=1.0)
 
 
 def fetch_side_conversation_ids() -> set:
@@ -327,8 +477,10 @@ def query_workspace_conversations(real_ws: str, current_cid: str) -> tuple:
                 is_subagent = True
                 return [], True
 
-        ws_name = os.path.basename(real_ws.rstrip("/"))
-        like_pat = f"%{urllib.parse.quote(ws_name)}%" if ws_name else "%"
+        ws_key = norm_path_key(real_ws)
+        ws_name = os.path.basename(real_ws.rstrip("/\\"))
+        like_pat_enc = f"%{urllib.parse.quote(ws_name)}%" if ws_name else "%"
+        like_pat_raw = f"%{ws_name}%" if ws_name else "%"
         try:
             cur.execute(
                 """
@@ -337,11 +489,11 @@ def query_workspace_conversations(real_ws: str, current_cid: str) -> tuple:
                 WHERE nesting_depth = 0
                   AND (parent_conversation_id = '' OR parent_conversation_id IS NULL)
                   AND conversation_id NOT IN (SELECT conversation_id FROM conversation_parents)
-                  AND workspace_uris LIKE ?
+                  AND (workspace_uris LIKE ? OR workspace_uris LIKE ?)
                 ORDER BY last_modified_time DESC
                 LIMIT 40
                 """,
-                (like_pat,),
+                (like_pat_enc, like_pat_raw),
             )
         except sqlite3.OperationalError:
             cur.execute(
@@ -350,15 +502,15 @@ def query_workspace_conversations(real_ws: str, current_cid: str) -> tuple:
                 FROM conversation_summaries
                 WHERE nesting_depth = 0
                   AND (parent_conversation_id = '' OR parent_conversation_id IS NULL)
-                  AND workspace_uris LIKE ?
+                  AND (workspace_uris LIKE ? OR workspace_uris LIKE ?)
                 ORDER BY last_modified_time DESC
                 LIMIT 40
                 """,
-                (like_pat,),
+                (like_pat_enc, like_pat_raw),
             )
         matched = []
         for cid, title, mod_time, uris_raw in cur.fetchall():
-            if real_ws in parse_workspace_uris(uris_raw):
+            if ws_key in parse_workspace_uris(uris_raw):
                 matched.append((cid, title or "", mod_time or ""))
                 if len(matched) >= 8:
                     break
@@ -394,13 +546,16 @@ def is_within_workspace(path_str: str, real_ws: str, base_cwd: str = "") -> str:
     if not path_str:
         return ""
     try:
-        p = Path(path_str)
+        local = uri_to_local_path(path_str)
+        p = Path(os.path.expanduser(local))
         if not p.is_absolute():
             p = Path(base_cwd or real_ws) / p
         rp = os.path.realpath(str(p))
-        if rp == real_ws or rp.startswith(real_ws.rstrip("/") + os.sep):
+        rp_key = norm_path_key(rp)
+        ws_key = norm_path_key(real_ws)
+        if os.path.commonpath([rp_key, ws_key]) == ws_key:
             return rp
-    except Exception:
+    except (ValueError, OSError):
         pass
     return ""
 
@@ -469,7 +624,6 @@ def extract_user_topics(user_msgs: list) -> str:
         if len(pool) <= 5:
             selected = pool
         else:
-            # 取首轮 + 中间均匀抽样 2 轮 + 最近 2 轮，保留全过程脉络
             n = len(pool)
             mid1 = max(1, n // 3)
             mid2 = min(n - 3, max(mid1 + 1, (2 * n) // 3))
@@ -478,8 +632,8 @@ def extract_user_topics(user_msgs: list) -> str:
                 if 0 <= idx < n and idx not in idxs:
                     idxs.append(idx)
             selected = [pool[i] for i in idxs]
-    parts = [f"{i + 1}){shorten(s, 50)}" for i, s in enumerate(selected)]
-    return shorten(" → ".join(parts), 260)
+    parts = [f"{i + 1}){shorten(s, 65)}" for i, s in enumerate(selected)]
+    return shorten(" → ".join(parts), 320)
 
 
 def strip_md_inline(text: str) -> str:
@@ -505,14 +659,12 @@ def extract_reply_keypoints(raw_reply: str, max_chars: int = 540) -> str:
             continue
         filtered.append(ln)
 
-    # 1. 尝试抽取小标题结构块（优先按主层级标题归组，避免四级子标题挤掉二/三节）
     raw_headings = []
     for ln in filtered:
         m = re.match(r"^\s*(#{1,4})\s+(.+)$", ln)
         if m:
             raw_headings.append(len(m.group(1)))
     min_level = min(raw_headings) if raw_headings else 3
-    # 若最浅层级至少有 2 个标题，则只按最浅主标题切块，其余子标题并入正文
     split_max_level = min_level if raw_headings.count(min_level) >= 2 else 4
 
     sections = []
@@ -557,7 +709,6 @@ def extract_reply_keypoints(raw_reply: str, max_chars: int = 540) -> str:
         out = "；".join(blocks)
         return shorten(out, max_chars)
 
-    # 2. 尝试抽取编号结论或重点列表
     bullets = []
     for ln in filtered:
         s = ln.strip()
@@ -570,7 +721,6 @@ def extract_reply_keypoints(raw_reply: str, max_chars: int = 540) -> str:
     if len(bullets) >= 2:
         return shorten("；".join(bullets), max_chars)
 
-    # 3. 纯段落兜底：跳过寒暄开场句后抽取实质结论
     plain = strip_md_inline(" ".join(x.strip() for x in filtered if x.strip()))
     trimmed = re.sub(
         r"^(?:这三个问题问得非常到位[^。]*。|[^。]{0,30}我直接给你[^：:]*[：:]\s*)",
@@ -612,7 +762,7 @@ def extract_transcript_summary(tpath: Path, db_title: str, real_ws: str, db_mod_
                     turn_pairs.append(
                         {
                             "turn": len(user_msgs),
-                            "q": shorten(clean_user_prompt(msg), 75),
+                            "q": shorten(clean_user_prompt(msg), 120),
                             "a": "",
                         }
                     )
@@ -622,7 +772,7 @@ def extract_transcript_summary(tpath: Path, db_title: str, real_ws: str, db_mod_
                 if content and not tcalls:
                     raw_last_reply = content
                     if turn_pairs:
-                        turn_pairs[-1]["a"] = extract_reply_keypoints(content, max_chars=220)
+                        turn_pairs[-1]["a"] = extract_reply_keypoints(content, max_chars=300)
                 for tc in tcalls:
                     name = tc.get("name", "")
                     if name in EDIT_TOOL_NAMES:
@@ -631,8 +781,9 @@ def extract_transcript_summary(tpath: Path, db_title: str, real_ws: str, db_mod_
                         rp = is_within_workspace(raw_p, real_ws)
                         if rp:
                             rel = os.path.relpath(rp, real_ws)
-                            if rel not in seen_files:
-                                seen_files.add(rel)
+                            rel_key = os.path.normcase(rel) if IS_WIN else rel
+                            if rel_key not in seen_files:
+                                seen_files.add(rel_key)
                                 files_touched.append(rel)
 
     try:
@@ -657,8 +808,8 @@ def extract_transcript_summary(tpath: Path, db_title: str, real_ws: str, db_mod_
         "topics": topics,
         "key_points": key_points,
         "recent_turns": turn_pairs[-6:],
-        "last_user": shorten(clean_user_prompt(last_user), 90),
-        "last_reply": shorten(last_reply, 180),
+        "last_user": shorten(clean_user_prompt(last_user), 140),
+        "last_reply": shorten(last_reply, 320),
         "files_touched": files_touched[:5],
         "updated_at": updated_at,
         "updated_ts": ts,
@@ -716,23 +867,45 @@ def sync_workspace_from_db(ws_dir: Path, real_ws: str, current_cid: str) -> None
 
 def build_peer_inject_message(peers: list) -> str:
     header = "[同项目其他对话最新同步]"
-    footer = "（本机自动同步；追问参数/原话时再用 read_file 读记录）"
-    n_peers = max(1, len(peers))
-    # 精确扣除 header、footer 及所有块间换行符
-    budget = MAX_INJECT_CHARS - len(header) - len(footer) - (n_peers + 1)
-    per_budget = max(320, budget // n_peers)
-    title_limit = 45 if n_peers == 1 else 32
+    std_prefix = str(BRAIN_DIR) + os.sep
+    std_suffix = os.sep + os.path.join(".system_generated", "logs", "transcript.jsonl")
 
-    def render_block(item: dict, missed_turns: int, block_budget: int, t_limit: int, with_turns: bool = True) -> str:
+    def compact_record_ref(peer_cid: str, tpath: str) -> tuple:
+        """若记录位于标准 BRAIN_DIR 下，返回短 id 省掉重复绝对路径；否则保留原路径。"""
+        if not tpath:
+            return "", False
+        expected = f"{std_prefix}{peer_cid}{std_suffix}" if peer_cid else ""
+        if expected and tpath == expected:
+            return f"  id: {peer_cid}", True
+        if tpath.startswith(std_prefix) and tpath.endswith(std_suffix):
+            mid = tpath[len(std_prefix) : -len(std_suffix)]
+            if mid and os.sep not in mid and "/" not in mid and "\\" not in mid:
+                return f"  id: {mid}", True
+        return f"  记录: {tpath}", False
+
+    has_std_ref = any(compact_record_ref(cid, item.get("transcript_path", ""))[1] for cid, item, _ in peers)
+    if has_std_ref:
+        footer = (
+            f"（本机自动同步；追问参数/原话时用 read_file 读 "
+            f"{std_prefix}<id>{std_suffix}）"
+        )
+    else:
+        footer = "（本机自动同步；追问参数/原话时再用 read_file 读记录）"
+
+    n_peers = max(1, len(peers))
+    budget = MAX_INJECT_CHARS - len(header) - len(footer) - (n_peers + 1)
+    per_budget = max(460, budget // n_peers)
+    title_limit = 45 if n_peers == 1 else 36
+
+    def render_block(peer_cid: str, item: dict, missed_turns: int, block_budget: int, t_limit: int, with_turns: bool = True) -> str:
         title = shorten(item.get("title") or "对话", t_limit)
         turns = int(item.get("turn_count") or 0)
         files = item.get("files_touched") or []
         f_str = f" 改:{','.join(os.path.basename(f) for f in files[:2])}" if (with_turns and files) else ""
         tpath = item.get("transcript_path", "")
-        rec_line = f"  记录: {tpath}" if tpath else ""
+        rec_line, _ = compact_record_ref(peer_cid, tpath)
         recent = item.get("recent_turns") or []
 
-        # 模式 1：来回切换只新增了 1 轮 -> 极简增量（不重复旧主线）
         if missed_turns == 1:
             t_str = f"{item.get('updated_at', '')}，第{turns}轮更新" if (with_turns and turns) else f"{item.get('updated_at', '')} 更新"
             head_line = f"•《{title}》({t_str}){f_str}"
@@ -743,10 +916,10 @@ def build_peer_inject_message(peers: list) -> str:
                 overhead += 7
             if new_a:
                 overhead += 7
-            avail = max(60, min(230, block_budget - overhead))
-            q_budget = min(len(new_q), 75, max(30, int(avail * 0.35))) if new_q else 0
+            avail = max(120, min(420, block_budget - overhead))
+            q_budget = min(len(new_q), 120, max(40, int(avail * 0.32))) if new_q else 0
             q_txt = shorten(new_q, q_budget) if new_q else ""
-            a_budget = min(145, max(30, avail - len(q_txt))) if new_a else 0
+            a_budget = min(280, max(60, avail - len(q_txt))) if new_a else 0
             a_txt = shorten(new_a, a_budget) if new_a else ""
             parts = [head_line]
             if q_txt:
@@ -757,23 +930,22 @@ def build_peer_inject_message(peers: list) -> str:
                 parts.append(rec_line)
             return "\n".join(parts)
 
-        # 模式 2：来回切换期间隔壁连聊了 2~3 轮 -> 逐轮补齐漏掉的 2~3 轮问答
         if 2 <= missed_turns <= 3 and recent:
             missed_slice = recent[-missed_turns:]
             t_range = f"第{missed_slice[0]['turn']}~{missed_slice[-1]['turn']}轮"
             head_line = f"•《{title}》({item.get('updated_at', '')}，新增{len(missed_slice)}轮:{t_range}){f_str}"
             overhead = len(head_line) + (1 + len(rec_line) if rec_line else 0)
-            avail = max(120, block_budget - overhead)
-            per_round = max(48, (avail - len(missed_slice)) // len(missed_slice))
+            avail = max(180, block_budget - overhead)
+            per_round = max(72, (avail - len(missed_slice)) // len(missed_slice))
             parts = [head_line]
             for rt in missed_slice:
                 prefix = f"  [第{rt.get('turn')}轮] "
-                r_avail = max(32, per_round - len(prefix))
+                r_avail = max(48, per_round - len(prefix))
                 q_s = rt.get("q") or ""
                 a_s = rt.get("a") or ""
                 if q_s and a_s:
-                    q_b = min(len(q_s), max(24, int(r_avail * 0.45)))
-                    a_b = max(20, r_avail - q_b - 5)
+                    q_b = min(len(q_s), 90, max(28, int(r_avail * 0.38)))
+                    a_b = max(32, r_avail - q_b - 5)
                     parts.append(f"{prefix}问:{shorten(q_s, q_b)} → 答:{shorten(a_s, a_b)}")
                 elif q_s:
                     parts.append(f"{prefix}问:{shorten(q_s, r_avail - 2)}")
@@ -783,30 +955,29 @@ def build_peer_inject_message(peers: list) -> str:
                 parts.append(rec_line)
             return "\n".join(parts)
 
-        # 模式 3：来回切换期间隔壁一口气连聊 >3 轮 -> 按 1600 最大上限铺满「新增脉络 + 最新 3 轮问答」
         if missed_turns > 3 and recent:
             head_line = f"•《{title}》({item.get('updated_at', '')}，新增{missed_turns}轮，现共{turns}轮){f_str}"
             overhead = len(head_line) + (1 + len(rec_line) if rec_line else 0)
-            avail = max(160, block_budget - overhead)
+            avail = max(240, block_budget - overhead)
             trail_slice = recent[-min(len(recent), missed_turns, 6) :]
-            trail_raw = " → ".join(f"{rt['turn']}){shorten(rt.get('q') or '', 32)}" for rt in trail_slice if rt.get("q"))
-            trail_budget = min(len(trail_raw), max(70, int(avail * 0.28))) if trail_raw else 0
+            trail_raw = " → ".join(f"{rt['turn']}){shorten(rt.get('q') or '', 40)}" for rt in trail_slice if rt.get("q"))
+            trail_budget = min(len(trail_raw), max(90, int(avail * 0.25))) if trail_raw else 0
             trail_line = f"  新增脉络: {shorten(trail_raw, trail_budget)}" if trail_raw else ""
 
             latest_slice = recent[-3:]
-            rem_avail = max(90, avail - (len(trail_line) + 1 if trail_line else 0))
-            per_round = max(48, (rem_avail - len(latest_slice)) // len(latest_slice))
+            rem_avail = max(140, avail - (len(trail_line) + 1 if trail_line else 0))
+            per_round = max(72, (rem_avail - len(latest_slice)) // len(latest_slice))
             parts = [head_line]
             if trail_line:
                 parts.append(trail_line)
             for rt in latest_slice:
                 prefix = f"  [第{rt.get('turn')}轮] "
-                r_avail = max(32, per_round - len(prefix))
+                r_avail = max(48, per_round - len(prefix))
                 q_s = rt.get("q") or ""
                 a_s = rt.get("a") or ""
                 if q_s and a_s:
-                    q_b = min(len(q_s), max(22, int(r_avail * 0.42)))
-                    a_b = max(20, r_avail - q_b - 5)
+                    q_b = min(len(q_s), 90, max(28, int(r_avail * 0.38)))
+                    a_b = max(32, r_avail - q_b - 5)
                     parts.append(f"{prefix}问:{shorten(q_s, q_b)} → 答:{shorten(a_s, a_b)}")
                 elif q_s:
                     parts.append(f"{prefix}问:{shorten(q_s, r_avail - 2)}")
@@ -814,7 +985,6 @@ def build_peer_inject_message(peers: list) -> str:
                 parts.append(rec_line)
             return "\n".join(parts)
 
-        # 模式 0：首次认识该隔壁对话 -> 完整「主线(62%) + 结论(38%)」
         t_str = f"{item.get('updated_at', '')}，共{turns}轮" if (with_turns and turns) else item.get("updated_at", "")
         head_line = f"•《{title}》({t_str}){f_str}"
 
@@ -823,21 +993,21 @@ def build_peer_inject_message(peers: list) -> str:
 
         overhead = len(head_line) + (1 + len(rec_line) if rec_line else 0)
         if topics:
-            overhead += 7  # "\n  主线: "
+            overhead += 7
         if kp:
-            overhead += 7  # "\n  结论: "
+            overhead += 7
 
-        content_avail = max(70, block_budget - overhead)
+        content_avail = max(120, block_budget - overhead)
         if topics:
-            min_kp = 45 if kp else 0
-            max_topic = max(50, content_avail - min_kp)
-            topic_budget = min(len(topics), max(110, int(content_avail * 0.62)), max_topic)
+            min_kp = 80 if kp else 0
+            max_topic = max(60, content_avail - min_kp)
+            topic_budget = min(len(topics), max(130, int(content_avail * 0.50)), max_topic)
             topic_txt = shorten(topics, topic_budget)
         else:
             topic_txt = ""
 
-        kp_cap = 180 if n_peers == 1 else 130
-        kp_budget = min(kp_cap, max(30, content_avail - len(topic_txt))) if kp else 0
+        kp_cap = 300 if n_peers == 1 else 260
+        kp_budget = min(kp_cap, max(50, content_avail - len(topic_txt))) if kp else 0
         kp_txt = shorten(kp, kp_budget) if kp else ""
 
         parts = [head_line]
@@ -849,11 +1019,11 @@ def build_peer_inject_message(peers: list) -> str:
             parts.append(rec_line)
         return "\n".join(parts)
 
-    blocks = [render_block(item, missed_turns, per_budget, title_limit, with_turns=True) for _, item, missed_turns in peers]
+    blocks = [render_block(cid, item, missed_turns, per_budget, title_limit, with_turns=True) for cid, item, missed_turns in peers]
     msg = f"{header}\n" + "\n".join(blocks) + f"\n{footer}"
     if len(msg) > MAX_INJECT_CHARS:
-        tight_budget = max(220, budget // n_peers)
-        tight_blocks = [render_block(item, missed_turns, tight_budget, 20, with_turns=False) for _, item, missed_turns in peers]
+        tight_budget = max(320, budget // n_peers)
+        tight_blocks = [render_block(cid, item, missed_turns, tight_budget, 24, with_turns=False) for cid, item, missed_turns in peers]
         msg = f"{header}\n" + "\n".join(tight_blocks) + f"\n{footer}"
     return msg
 
@@ -871,7 +1041,6 @@ def is_forked_side_transcript(tpath: Path, payload: dict = None) -> bool:
                         obj = json.loads(ln)
                         return int(obj.get("step_index") or 0) > 0
         elif payload is not None:
-            # transcript 尚未落盘但已有父步骤继承
             if int(payload.get("initialNumSteps") or 0) > 2:
                 return True
     except Exception:
@@ -885,67 +1054,252 @@ def parse_seen_entry(raw_val) -> tuple:
     return int(raw_val or 0), 0
 
 
+def is_side_or_subagent_conversation(current_cid: str) -> bool:
+    if not current_cid or not DB_PATH.exists():
+        return False
+    conn = None
+    try:
+        conn = open_db_readonly()
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                "SELECT parent_id FROM conversation_parents WHERE conversation_id = ?",
+                (current_cid,),
+            )
+            if cur.fetchone():
+                return True
+        except sqlite3.OperationalError:
+            pass
+        cur.execute(
+            "SELECT nesting_depth, parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?",
+            (current_cid,),
+        )
+        row = cur.fetchone()
+        if row and ((row[0] or 0) > 0 or bool(row[1])):
+            return True
+        return False
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def inspect_transcript_context(tpath: Path) -> tuple:
+    """从 transcript.jsonl 尾部快速解析 (最新有效上下文 token 数, 最新 USER_INPUT step_index)。
+    若最新节点之前刚出现 CHECKPOINT（压缩检查点）且尚无新的 PLANNER_RESPONSE，返回上下文为 0 避免误报。
+    """
+    if not tpath.exists() or not tpath.is_file():
+        return 0, -1
+    compact_tp = tpath.parent / "transcript.jsonl"
+    if tpath.name == "transcript_full.jsonl" and compact_tp.exists():
+        tpath = compact_tp
+    try:
+        size = tpath.stat().st_size
+        if size <= 524288:
+            lines = tpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+        else:
+            with tpath.open("rb") as f:
+                f.seek(max(0, size - 524288))
+                raw = f.read().decode("utf-8", errors="ignore")
+            lines = raw.splitlines()
+            if len(lines) > 1:
+                lines = lines[1:]
+    except OSError:
+        return 0, -1
+
+    latest_ctx = -1
+    latest_user_step_idx = -1
+    saw_checkpoint_before_planner = False
+
+    for line in reversed(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        stype = str(obj.get("type") or "")
+        if latest_user_step_idx < 0 and stype == "USER_INPUT":
+            idx_val = obj.get("step_index")
+            if isinstance(idx_val, int):
+                latest_user_step_idx = idx_val
+        if latest_ctx < 0 and not saw_checkpoint_before_planner:
+            if stype == "CHECKPOINT":
+                saw_checkpoint_before_planner = True
+                latest_ctx = 0
+            elif stype == "PLANNER_RESPONSE":
+                in_tok = int(obj.get("input_tokens") or 0)
+                cache_tok = int(obj.get("cache_read_tokens") or 0)
+                total = in_tok + cache_tok
+                if total > 0:
+                    latest_ctx = total
+        if latest_user_step_idx >= 0 and (latest_ctx >= 0 or saw_checkpoint_before_planner):
+            break
+
+    return max(0, latest_ctx), latest_user_step_idx
+
+
+def build_ctx_remind_message(payload: dict, current_cid: str, tpath: Path) -> str:
+    """超过设定上下文阈值（默认 256K）时，按“用户每发一句话提醒一次、同轮多工具不刷屏”策略生成末尾提醒。"""
+    cfg = load_config()
+    try:
+        threshold = int(cfg.get("ctx_remind_threshold", CTX_REMIND_THRESHOLD))
+    except (TypeError, ValueError):
+        threshold = CTX_REMIND_THRESHOLD
+    if threshold <= 0:
+        return ""
+
+    last_user_input = str(payload.get("lastUserInput") or "").lstrip()
+    if last_user_input.startswith("/compact"):
+        return ""
+
+    latest_ctx, latest_user_step_idx = inspect_transcript_context(tpath)
+    if latest_ctx < threshold:
+        return ""
+
+    if latest_user_step_idx >= 0:
+        turn_key = f"u:{latest_user_step_idx}"
+    else:
+        digest = hashlib.md5(last_user_input.encode("utf-8", errors="ignore")).hexdigest()[:8]
+        turn_key = f"i:{payload.get('initialNumSteps', -1)}:{digest}"
+
+    state_root = get_state_root()
+    state_path = state_root / "ctx_remind_state.json"
+    with file_lock(state_root / "ctx_remind.lock"):
+        state = read_json(state_path, {})
+        prev = state.get(current_cid)
+        if isinstance(prev, dict) and prev.get("last_turn_key") == turn_key:
+            return ""
+        state[current_cid] = {
+            "last_turn_key": turn_key,
+            "ctx": latest_ctx,
+            "ts": time.time(),
+        }
+        if len(state) > 200:
+            ranked = sorted(
+                state.items(),
+                key=lambda kv: float(kv[1].get("ts", 0.0)) if isinstance(kv[1], dict) else 0.0,
+                reverse=True,
+            )
+            state = dict(ranked[:200])
+        write_json_atomic(state_path, state)
+
+    ctx_k = latest_ctx / 1000.0
+    thr_k = threshold // 1000
+    return (
+        f"[上下文水位提醒] 当前会话上下文已达 {ctx_k:.1f}K（超过 {thr_k}K 阈值）。"
+        f"请在本轮最终回复的最末尾，单独附上一句简洁提醒，告知用户当前上下文已达 {ctx_k:.1f}K（超过 {thr_k}K），"
+        f"建议趁缓存还热时直接发 `/compact` 或 `/compact <下一句需求>` 压缩瘦身。"
+    )
+
+
 def handle_pre_invocation(payload: dict) -> dict:
     real_ws = resolve_workspace(payload)
     current_cid = str(payload.get("conversationId") or "").strip()
-    if not current_cid or is_excluded_workspace(real_ws):
+    if not current_cid:
         return {}
 
     raw_tp = str(payload.get("transcriptPath") or "").strip()
-    tpath = Path(raw_tp) if raw_tp else (BRAIN_DIR / current_cid / ".system_generated" / "logs" / "transcript.jsonl")
+    tpath = Path(uri_to_local_path(raw_tp)) if raw_tp else (BRAIN_DIR / current_cid / ".system_generated" / "logs" / "transcript.jsonl")
     if is_forked_side_transcript(tpath, payload):
         return {}
 
-    _, is_sub = query_workspace_conversations(real_ws, current_cid)
-    if is_sub:
+    if is_side_or_subagent_conversation(current_cid):
         return {}
 
-    ws_dir = get_ws_state_dir(real_ws)
-    sync_workspace_from_db(ws_dir, real_ws, current_cid)
+    inject_steps = []
 
-    digest_path = ws_dir / "digest.json"
-    with file_lock(ws_dir / "digest.lock"):
-        data = read_json(digest_path, {"conversations": {}, "seen_by": {}})
-        convs = data.get("conversations", {})
-        seen_map = data.setdefault("seen_by", {}).setdefault(current_cid, {})
+    if real_ws and not is_excluded_workspace(real_ws):
+        ws_dir = get_ws_state_dir(real_ws)
+        sync_workspace_from_db(ws_dir, real_ws, current_cid)
 
-        unseen = []
-        for peer_cid, item in convs.items():
-            if peer_cid == current_cid:
-                continue
-            rev = int(item.get("digest_rev", 1))
-            prev_rev, prev_turn = parse_seen_entry(seen_map.get(peer_cid, 0))
-            if rev > prev_rev:
-                cur_turn = int(item.get("turn_count") or 0)
-                if prev_rev == 0:
-                    missed_turns = 0  # 首次认识 -> 全量主线+结论
-                elif prev_turn > 0 and cur_turn > prev_turn:
-                    missed_turns = cur_turn - prev_turn
-                else:
-                    missed_turns = 1
-                unseen.append((peer_cid, item, missed_turns))
+        digest_path = ws_dir / "digest.json"
+        with file_lock(ws_dir / "digest.lock"):
+            data = read_json(digest_path, {"conversations": {}, "seen_by": {}})
+            convs = data.get("conversations", {})
+            is_known_conv = current_cid in data.get("seen_by", {}) or current_cid in data.get("context_seen_by", {})
+            seen_map = data.setdefault("seen_by", {}).setdefault(current_cid, {})
+            ctx_seen_map = data.setdefault("context_seen_by", {})
+            digest_dirty = False
 
-        if not unseen:
-            return {}
+            unseen = []
+            for peer_cid, item in convs.items():
+                if peer_cid == current_cid:
+                    continue
+                rev = int(item.get("digest_rev", 1))
+                prev_rev, prev_turn = parse_seen_entry(seen_map.get(peer_cid, 0))
+                if rev > prev_rev:
+                    cur_turn = int(item.get("turn_count") or 0)
+                    if prev_rev == 0:
+                        missed_turns = 0
+                    elif prev_turn > 0 and cur_turn > prev_turn:
+                        missed_turns = cur_turn - prev_turn
+                    else:
+                        missed_turns = 1
+                    unseen.append((peer_cid, item, missed_turns))
 
-        unseen.sort(key=lambda kv: float(kv[1].get("updated_ts", 0.0)), reverse=True)
-        selected = unseen[:3]
-        for peer_cid, item, _ in unseen:
-            seen_map[peer_cid] = {
-                "rev": int(item.get("digest_rev", 1)),
-                "turn": int(item.get("turn_count") or 0),
-            }
-        write_json_atomic(digest_path, data)
+            if unseen:
+                unseen.sort(key=lambda kv: float(kv[1].get("updated_ts", 0.0)), reverse=True)
+                selected = unseen[:MAX_PEERS_INJECT]
+                for peer_cid, item, _ in unseen:
+                    seen_map[peer_cid] = {
+                        "rev": int(item.get("digest_rev", 1)),
+                        "turn": int(item.get("turn_count") or 0),
+                    }
+                digest_dirty = True
+                peer_msg = build_peer_inject_message(selected)
+                if peer_msg:
+                    inject_steps.append({"systemMessage": {"systemMessage": peer_msg}})
 
-    msg = build_peer_inject_message(selected)
-    return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
+            # 检测项目统一共识文件（.agents/rules/project-context.md）是否刚被隔壁会话更新
+            ctx_file = Path(real_ws) / ".agents" / "rules" / "project-context.md"
+            if ctx_file.exists() and ctx_file.is_file():
+                try:
+                    cur_ctx_ns = int(ctx_file.stat().st_mtime_ns)
+                    prev_ctx_ns = int(ctx_seen_map.get(current_cid, 0) or 0)
+                    if cur_ctx_ns > prev_ctx_ns:
+                        ctx_seen_map[current_cid] = cur_ctx_ns
+                        digest_dirty = True
+                        # 仅提醒已开着的老会话；全新会话会自动加载规则，自己刚改的也不自提醒
+                        is_brand_new = (not is_known_conv) and int(payload.get("initialNumSteps") or 0) <= 2
+                        fps = read_json(ws_dir / "fingerprints.json", {})
+                        fp_entry = fps.get(norm_path_key(str(ctx_file))) or {}
+                        edited_by_self = str(fp_entry.get("by_cid") or "") == current_cid
+                        if not is_brand_new and not edited_by_self:
+                            upd_str = datetime.fromtimestamp(cur_ctx_ns / 1e9).strftime("%m-%d %H:%M")
+                            ctx_notice = (
+                                f"[项目共识已更新] 隔壁会话刚更新了项目统一规则 "
+                                f".agents/rules/project-context.md（{upd_str}）。"
+                                f"若本轮任务涉及最新口径、多窗口分工或在线表写权限，请先用 read_file 对齐最新内容。"
+                            )
+                            inject_steps.append({"systemMessage": {"systemMessage": ctx_notice}})
+                except OSError:
+                    pass
+
+            if digest_dirty:
+                write_json_atomic(digest_path, data)
+
+    ctx_msg = build_ctx_remind_message(payload, current_cid, tpath)
+    if ctx_msg:
+        inject_steps.append({"systemMessage": {"systemMessage": ctx_msg}})
+
+    return {"injectSteps": inject_steps} if inject_steps else {}
 
 
 def scan_workspace_doc_targets(real_ws: str, cmd: str) -> list:
     targets = []
-    base_depth = real_ws.rstrip(os.sep).count(os.sep)
+    cmd_cmp = cmd.replace("\\", "/").lower() if IS_WIN else cmd
+    ws_trimmed = real_ws.rstrip("/\\")
+    base_depth = ws_trimmed.count(os.sep)
     for root, dirs, files in os.walk(real_ws):
-        depth = root.rstrip(os.sep).count(os.sep) - base_depth
+        depth = root.rstrip("/\\").count(os.sep) - base_depth
         dirs[:] = [d for d in dirs if d not in SKIP_SCAN_DIRS and not d.startswith(".")]
         if depth >= 3:
             dirs[:] = []
@@ -957,7 +1311,14 @@ def scan_workspace_doc_targets(real_ws: str, cmd: str) -> list:
                 continue
             abs_p = os.path.realpath(os.path.join(root, fn))
             rel_p = os.path.relpath(abs_p, real_ws)
-            if abs_p in cmd or rel_p in cmd or fn in cmd:
+            if IS_WIN:
+                abs_cmp = abs_p.replace("\\", "/").lower()
+                rel_cmp = rel_p.replace("\\", "/").lower()
+                fn_cmp = fn.lower()
+                matched = abs_cmp in cmd_cmp or rel_cmp in cmd_cmp or fn_cmp in cmd_cmp
+            else:
+                matched = abs_p in cmd_cmp or rel_p in cmd_cmp or fn in cmd_cmp
+            if matched:
                 targets.append(abs_p)
                 if len(targets) >= 10:
                     return targets
@@ -967,7 +1328,7 @@ def scan_workspace_doc_targets(real_ws: str, cmd: str) -> list:
 def extract_referenced_script_texts(cmd: str, cwd: str) -> tuple:
     """扫描命令行引用的本地脚本文件，返回 (是否引用了脚本, 含写入特征的脚本正文列表)。"""
     try:
-        tokens = shlex.split(cmd)
+        tokens = shlex.split(cmd, posix=(not IS_WIN))
     except Exception:
         tokens = re.findall(r'"([^"]+)"|\'([^\']+)\'|(\S+)', cmd)
         tokens = [next(x for x in t if x) for t in tokens]
@@ -987,11 +1348,12 @@ def extract_referenced_script_texts(cmd: str, cwd: str) -> tuple:
             if not p.is_absolute():
                 p = Path(cwd) / p
             rp = os.path.realpath(str(p))
+            rp_key = norm_path_key(rp)
         except Exception:
             continue
-        if rp in seen or not os.path.isfile(rp):
+        if rp_key in seen or not os.path.isfile(rp):
             continue
-        seen.add(rp)
+        seen.add(rp_key)
         found_any = True
         try:
             if os.path.getsize(rp) > 262144:
@@ -1006,11 +1368,150 @@ def extract_referenced_script_texts(cmd: str, cwd: str) -> tuple:
     return found_any, write_texts
 
 
+def scan_external_office_paths(search_blob: str, real_ws: str) -> list:
+    """从命令行或脚本正文中提取工作区之外、真实存在的 Office 文档绝对路径（仅用于 WPS/Office 锁防撞）。"""
+    if not search_blob:
+        return []
+    office_ext_re = re.compile(
+        r"\.(?:pptx|ppt|xlsx|xls|xlsm|docx|doc|wps|et|dps)$", re.IGNORECASE
+    )
+    win_abs_re = re.compile(r"^[A-Za-z]:[/\\]")
+
+    # 收集引号内片段（支持含空格/中文的路径）以及按空白切分的裸 token
+    raw_cands = []
+    for m in re.finditer(r'"([^"\r\n]+)"|\'([^\'\r\n]+)\'', search_blob):
+        val = (m.group(1) or m.group(2) or "").strip()
+        if val:
+            raw_cands.append(val)
+    for tok in re.split(r"\s+", search_blob):
+        cleaned = tok.strip().strip("\"'(),;[]")
+        if cleaned:
+            raw_cands.append(cleaned)
+
+    def _normalize_abs(raw_s: str) -> str:
+        s = raw_s.strip()
+        if s.lower().startswith("file://"):
+            s = uri_to_local_path(s)
+        if IS_WIN and "\\\\" in s:
+            s = s.replace("\\\\", "\\")
+        if s.startswith("~/") or s.startswith("~\\"):
+            s = os.path.expanduser(s)
+        return s
+
+    def _is_abs_str(s: str) -> bool:
+        return s.startswith("/") or bool(win_abs_re.match(s))
+
+    def _in_ws(rp: str) -> bool:
+        if not real_ws:
+            return False
+        return bool(is_within_workspace(rp, real_ws, real_ws))
+
+    results = []
+    seen = set()
+    ext_dirs = []
+    seen_dirs = set()
+    rel_office_names = []
+
+    for item in raw_cands:
+        s = _normalize_abs(item)
+        if not s:
+            continue
+        if _is_abs_str(s):
+            if office_ext_re.search(s):
+                try:
+                    rp = os.path.realpath(s)
+                except Exception:
+                    continue
+                bn = os.path.basename(rp)
+                if bn.startswith(".~") or bn.startswith("~$"):
+                    continue
+                if _in_ws(rp):
+                    continue
+                rk = norm_path_key(rp)
+                if rk not in seen and os.path.isfile(rp):
+                    seen.add(rk)
+                    results.append(rp)
+                    if len(results) >= 10:
+                        return results
+            else:
+                try:
+                    if os.path.isdir(s):
+                        rd = os.path.realpath(s)
+                        dk = norm_path_key(rd)
+                        if dk not in seen_dirs and not _in_ws(rd):
+                            seen_dirs.add(dk)
+                            ext_dirs.append(rd)
+                except OSError:
+                    pass
+        elif office_ext_re.search(s) and "/" not in s and "\\" not in s:
+            if not (s.startswith(".~") or s.startswith("~$")):
+                rel_office_names.append(s)
+
+    # 兜底支持脚本里 DIR + 文件名（如 os.path.join(BASE_DIR, "xxx.pptx")）的拼接写法
+    if ext_dirs and rel_office_names and len(results) < 10:
+        for d in ext_dirs[:8]:
+            for fn in rel_office_names[:16]:
+                cand = os.path.join(d, fn)
+                try:
+                    if os.path.isfile(cand):
+                        rp = os.path.realpath(cand)
+                        if _in_ws(rp):
+                            continue
+                        rk = norm_path_key(rp)
+                        if rk not in seen:
+                            seen.add(rk)
+                            results.append(rp)
+                            if len(results) >= 10:
+                                return results
+                except OSError:
+                    continue
+
+    return results
+
+
+def extract_external_office_targets(payload: dict, real_ws: str) -> list:
+    """提取工作区之外、可能被本次写入触碰的真实 Office 文档绝对路径。"""
+    tc = payload.get("toolCall") or {}
+    tname = str(tc.get("name") or "")
+    args = tc.get("args") or {}
+    cwd = uri_to_local_path(str(payload.get("cwd") or "")) or real_ws
+
+    if tname in EDIT_TOOL_NAMES:
+        raw_p = str(args.get("Path") or args.get("TargetFile") or args.get("path") or "").strip()
+        if not raw_p:
+            return []
+        if real_ws and is_within_workspace(raw_p, real_ws, cwd):
+            return []
+        try:
+            p = Path(os.path.expanduser(raw_p))
+            if not p.is_absolute() and cwd:
+                p = Path(cwd) / p
+            if p.suffix.lower() in OFFICE_EXTS and p.is_file():
+                rp = os.path.realpath(str(p))
+                if not (os.path.basename(rp).startswith(".~") or os.path.basename(rp).startswith("~$")):
+                    return [rp]
+        except Exception:
+            return []
+        return []
+
+    if tname == "run_command":
+        cmd = str(args.get("CommandLine") or args.get("command") or "")
+        if not cmd or not CMD_WRITE_RE.search(cmd):
+            return []
+        found_script, write_texts = extract_referenced_script_texts(cmd, cwd)
+        if found_script and not write_texts and not INLINE_OR_DIRECT_WRITE_RE.search(cmd):
+            return []
+        search_blob = "\n".join([cmd] + write_texts) if write_texts else cmd
+        return scan_external_office_paths(search_blob, real_ws)
+
+    return []
+
+
 def extract_target_files(payload: dict, real_ws: str) -> list:
     tc = payload.get("toolCall") or {}
     tname = str(tc.get("name") or "")
     args = tc.get("args") or {}
-    cwd = str(payload.get("cwd") or real_ws)
+    cwd = uri_to_local_path(str(payload.get("cwd") or "")) or real_ws
 
     if tname in EDIT_TOOL_NAMES:
         raw_p = str(args.get("Path") or args.get("TargetFile") or args.get("path") or "").strip()
@@ -1031,6 +1532,14 @@ def extract_target_files(payload: dict, real_ws: str) -> list:
 
 
 def get_boot_time() -> float:
+    if IS_WIN:
+        try:
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetTickCount64.restype = ctypes.c_uint64
+            uptime_ms = kernel32.GetTickCount64()
+            return time.time() - (uptime_ms / 1000.0)
+        except Exception:
+            return 0.0
     try:
         res = subprocess.run(
             ["/usr/sbin/sysctl", "-n", "kern.boottime"],
@@ -1047,7 +1556,71 @@ def get_boot_time() -> float:
     return 0.0
 
 
+def is_windows_file_in_use(target_path: Path) -> bool:
+    """Windows 原生文件占用探测：尝试独占读打开，触发共享/锁冲突即视为被占用。"""
+    if not IS_WIN or not target_path.exists() or not target_path.is_file():
+        return False
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        GENERIC_READ = 0x80000000
+        OPEN_EXISTING = 3
+        FILE_ATTRIBUTE_NORMAL = 0x80
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        handle = kernel32.CreateFileW(
+            str(target_path),
+            GENERIC_READ,
+            0,  # dwShareMode=0 拒绝一切外部已打开共享句柄
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        if handle == INVALID_HANDLE_VALUE or handle is None:
+            err = ctypes.get_last_error()
+            return err in (32, 33)  # ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+    except Exception:
+        pass
+    return False
+
+
 def has_active_office_gui() -> bool:
+    if IS_WIN:
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            res = subprocess.run(
+                ["tasklist", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                timeout=2.0,
+                creationflags=flags,
+                check=False,
+            )
+            for line in (res.stdout or "").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                img = line.split('","', 1)[0].strip('"').lower()
+                if not img or img in HELPER_PROCESS_NAMES:
+                    continue
+                if img in ACTIVE_OFFICE_PROCESSES:
+                    return True
+        except Exception:
+            pass
+        return False
+
     try:
         res = subprocess.run(
             ["/bin/ps", "-eo", "comm"],
@@ -1071,6 +1644,8 @@ def find_active_office_lock(target_path: Path) -> bool:
     ext = target_path.suffix.lower()
     if ext not in OFFICE_EXTS:
         return False
+    if IS_WIN and is_windows_file_in_use(target_path):
+        return True
     name = target_path.name
     candidates = [
         target_path.parent / f".~{name}",
@@ -1111,15 +1686,16 @@ def save_undo_backup(ws_dir: Path, target_path: Path, real_ws: str, tag: str = "
     if not target_path.exists() or not target_path.is_file():
         return ""
     undo_dir = ws_dir / "undo"
-    undo_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    _ensure_dir_private(undo_dir)
     sha = file_sha256(target_path)
     abs_p = os.path.realpath(str(target_path))
+    abs_key = norm_path_key(abs_p)
     rel_p = os.path.relpath(abs_p, real_ws)
 
     with file_lock(ws_dir / "undo.lock"):
         idx_path = undo_dir / "index.json"
         items = read_json(idx_path, [])
-        same_file = [x for x in items if x.get("abs_path") == abs_p]
+        same_file = [x for x in items if norm_path_key(str(x.get("abs_path", ""))) == abs_key]
         if same_file and same_file[-1].get("sha256") == sha:
             return str(same_file[-1].get("id") or "")
 
@@ -1142,8 +1718,7 @@ def save_undo_backup(ws_dir: Path, target_path: Path, real_ws: str, tag: str = "
             }
         )
 
-        # 每文件最多保留 MAX_UNDO_PER_FILE 份
-        per_file_ids = [x for x in items if x.get("abs_path") == abs_p]
+        per_file_ids = [x for x in items if norm_path_key(str(x.get("abs_path", ""))) == abs_key]
         if len(per_file_ids) > MAX_UNDO_PER_FILE:
             drop_set = {x["id"] for x in per_file_ids[: len(per_file_ids) - MAX_UNDO_PER_FILE]}
             kept = []
@@ -1157,7 +1732,6 @@ def save_undo_backup(ws_dir: Path, target_path: Path, real_ws: str, tag: str = "
                     kept.append(x)
             items = kept
 
-        # 工作区总量上限控制
         total_size = sum(int(x.get("size", 0)) for x in items)
         while total_size > MAX_UNDO_WS_BYTES and len(items) > 1:
             oldest = items.pop(0)
@@ -1181,6 +1755,17 @@ def get_conv_title(ws_dir: Path, cid: str) -> str:
 
 def handle_pre_tool_use(payload: dict) -> dict:
     real_ws = resolve_workspace(payload)
+    save_hotkey = "Ctrl+S" if IS_WIN else "Cmd+S"
+
+    # 先拦截工作区外正被 WPS/Office 占用的文档（如跨目录脚本修改外部 PPT/Excel）
+    for ext_p in extract_external_office_targets(payload, real_ws or ""):
+        tp = Path(ext_p)
+        if find_active_office_lock(tp):
+            return {
+                "decision": "deny",
+                "reason": f"检测到《{tp.name}》正被 WPS/Office 打开，请先提醒用户切回软件按 {save_hotkey} 保存并关闭该窗口，关闭后再继续修改。",
+            }
+
     if not real_ws:
         return {"decision": "allow"}
     targets = extract_target_files(payload, real_ws)
@@ -1199,7 +1784,8 @@ def handle_pre_tool_use(payload: dict) -> dict:
         locks = {k: v for k, v in locks.items() if float(v.get("expires_at", 0.0)) > now}
 
         for abs_p in targets:
-            holder = locks.get(abs_p)
+            lock_key = norm_path_key(abs_p)
+            holder = locks.get(lock_key) or locks.get(abs_p)
             if holder and holder.get("cid") != current_cid:
                 peer_title = holder.get("title") or str(holder.get("cid", ""))[:8]
                 write_json_atomic(ws_dir / "locks.json", locks)
@@ -1214,14 +1800,15 @@ def handle_pre_tool_use(payload: dict) -> dict:
                 write_json_atomic(ws_dir / "locks.json", locks)
                 return {
                     "decision": "deny",
-                    "reason": f"检测到《{tp.name}》正被 WPS/Office 打开，请先提醒用户切回软件按 Cmd+S 保存并关闭该窗口，关闭后再继续修改。",
+                    "reason": f"检测到《{tp.name}》正被 WPS/Office 打开，请先提醒用户切回软件按 {save_hotkey} 保存并关闭该窗口，关闭后再继续修改。",
                 }
 
             if tp.exists() and tp.is_file():
                 cur_sha = file_sha256(tp)
+                fp_key = norm_path_key(abs_p)
                 with file_lock(ws_dir / "fp.lock"):
                     fps = read_json(ws_dir / "fingerprints.json", {})
-                prev_fp = fps.get(abs_p)
+                prev_fp = fps.get(fp_key) or fps.get(abs_p)
                 if prev_fp and prev_fp.get("sha256") and prev_fp["sha256"] != cur_sha:
                     save_undo_backup(ws_dir, tp, real_ws, tag="manual")
                     if tname == "write_file" and bool(args.get("Overwrite")):
@@ -1234,7 +1821,8 @@ def handle_pre_tool_use(payload: dict) -> dict:
 
         my_title = get_conv_title(ws_dir, current_cid)
         for abs_p in targets:
-            locks[abs_p] = {
+            lock_key = norm_path_key(abs_p)
+            locks[lock_key] = {
                 "cid": current_cid,
                 "title": my_title,
                 "acquired_at": now,
@@ -1255,13 +1843,13 @@ def handle_post_tool_use(payload: dict) -> dict:
         return {}
 
     ws_dir = get_ws_state_dir(real_ws)
-    target_set = set(targets)
+    target_keys = {norm_path_key(t) for t in targets} | set(targets)
     with file_lock(ws_dir / "locks.lock"):
         locks = read_json(ws_dir / "locks.json", {})
         new_locks = {
             k: v
             for k, v in locks.items()
-            if not (v.get("cid") == current_cid and k in target_set)
+            if not (v.get("cid") == current_cid and (k in target_keys or norm_path_key(k) in target_keys))
         }
         write_json_atomic(ws_dir / "locks.json", new_locks)
 
@@ -1273,7 +1861,7 @@ def handle_post_tool_use(payload: dict) -> dict:
             if tp.exists() and tp.is_file():
                 try:
                     st = tp.stat()
-                    fps[abs_p] = {
+                    fps[norm_path_key(abs_p)] = {
                         "sha256": file_sha256(tp),
                         "mtime_ns": st.st_mtime_ns,
                         "size": st.st_size,
@@ -1300,7 +1888,7 @@ def handle_stop(payload: dict) -> dict:
 
         if not is_excluded_workspace(real_ws):
             raw_tp = str(payload.get("transcriptPath") or "").strip()
-            tpath = Path(raw_tp) if raw_tp else (BRAIN_DIR / current_cid / ".system_generated" / "logs" / "transcript.jsonl")
+            tpath = Path(uri_to_local_path(raw_tp)) if raw_tp else (BRAIN_DIR / current_cid / ".system_generated" / "logs" / "transcript.jsonl")
             compact_tp = tpath.parent / "transcript.jsonl"
             if tpath.name == "transcript_full.jsonl" and compact_tp.exists():
                 tpath = compact_tp
@@ -1382,11 +1970,110 @@ def cmd_status(real_ws: str) -> int:
     return 0
 
 
+def cmd_overview(real_ws: str) -> int:
+    """面向多会话协同（开工拆线 / 半路拉齐 / 全盘进度汇总 / 目录体检）的只读全盘快照。"""
+    ws_path = Path(real_ws)
+    ws_dir = get_ws_state_dir(real_ws)
+    sync_workspace_from_db(ws_dir, real_ws, "")
+    digest = read_json(ws_dir / "digest.json", {"conversations": {}, "seen_by": {}})
+    locks = read_json(ws_dir / "locks.json", {})
+    now = time.time()
+    active_locks = {k: v for k, v in locks.items() if float(v.get("expires_at", 0.0)) > now}
+
+    ctx_file = ws_path / ".agents" / "rules" / "project-context.md"
+    readme_file = ws_path / "项目说明.md"
+
+    print(f"=== 项目协同全盘扫描 ===")
+    print(f"工作区: {real_ws}")
+    if ctx_file.exists():
+        st = ctx_file.stat()
+        print(f"项目共识规则 (.agents/rules/project-context.md): 已存在（更新于 {datetime.fromtimestamp(st.st_mtime).strftime('%Y-%m-%d %H:%M')}，{st.st_size} bytes）")
+    else:
+        print("项目共识规则 (.agents/rules/project-context.md): 尚未建立")
+    if readme_file.exists():
+        st = readme_file.stat()
+        print(f"项目全景手册 (项目说明.md): 已存在（更新于 {datetime.fromtimestamp(st.st_mtime).strftime('%Y-%m-%d %H:%M')}，{st.st_size} bytes）")
+    else:
+        print("项目全景手册 (项目说明.md): 无")
+    print(f"活跃文件锁: {len(active_locks)} 个")
+    for k, v in active_locks.items():
+        print(f"  - {os.path.basename(k)} -> {v.get('title')} ({v.get('cid', '')[:8]})")
+
+    convs = sorted(
+        digest.get("conversations", {}).items(),
+        key=lambda kv: float(kv[1].get("updated_ts", 0.0)),
+        reverse=True,
+    )
+    print(f"\n=== 已有主会话（共 {len(convs)} 个，按最近活跃排序） ===")
+    if not convs:
+        print("  （暂无已收录的历史主会话）")
+    for idx, (cid, info) in enumerate(convs, 1):
+        title = info.get("title") or cid[:8]
+        updated = info.get("updated_at") or ""
+        turns = int(info.get("turn_count") or 0)
+        files = info.get("files_touched") or []
+        topics = info.get("topics") or info.get("last_user") or ""
+        kp = info.get("key_points") or info.get("last_reply") or ""
+        tpath = info.get("transcript_path") or ""
+        print(f"{idx}. 《{title}》 [{updated}｜共{turns}轮｜id={cid[:8]}]")
+        if files:
+            print(f"   改动文件: {', '.join(files[:8])}")
+        if topics:
+            print(f"   主线: {shorten(topics, 240)}")
+        if kp:
+            print(f"   最新结论: {shorten(kp, 260)}")
+        if tpath:
+            print(f"   记录: {tpath}")
+
+    print(f"\n=== 根目录结构体检（仅顶层可见项） ===")
+    dirs = []
+    files_top = []
+    hidden_misc = []
+    if ws_path.exists() and ws_path.is_dir():
+        for item in sorted(ws_path.iterdir(), key=lambda p: (not p.is_dir(), p.name)):
+            name = item.name
+            if name in (".DS_Store", "Thumbs.db", "desktop.ini"):
+                continue
+            try:
+                st = item.stat()
+                mstr = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
+                sz = st.st_size
+            except OSError:
+                mstr = "?"
+                sz = 0
+            if name.startswith("."):
+                hidden_misc.append(f"{name}{'/' if item.is_dir() else ''} ({mstr})")
+            elif item.is_dir():
+                try:
+                    cnt = sum(1 for x in item.iterdir() if x.name not in (".DS_Store", "Thumbs.db"))
+                except OSError:
+                    cnt = -1
+                dirs.append(f"  [目录] {name}/ （{cnt} 项｜更新 {mstr}）")
+            else:
+                kb = sz / 1024.0
+                sz_str = f"{kb / 1024.0:.1f} MB" if kb >= 1024 else f"{kb:.0f} KB"
+                files_top.append(f"  [文件] {name} （{sz_str}｜更新 {mstr}）")
+    print(f"子目录 ({len(dirs)} 个):")
+    for line in dirs:
+        print(line)
+    print(f"根目录散落文件 ({len(files_top)} 个):")
+    for line in files_top:
+        print(line)
+    if hidden_misc:
+        print(f"隐藏项: {', '.join(hidden_misc)}")
+    return 0
+
+
 def cmd_undo_list(real_ws: str, file_filter: str = "") -> int:
     ws_dir = get_ws_state_dir(real_ws)
     items = read_json(ws_dir / "undo" / "index.json", [])
     if file_filter:
-        items = [x for x in items if file_filter in str(x.get("rel_path", ""))]
+        ff = file_filter.lower() if IS_WIN else file_filter
+        items = [
+            x
+            for x in items
+            if ff in (str(x.get("rel_path", "")).lower() if IS_WIN else str(x.get("rel_path", "")))
+        ]
     if not items:
         print("暂无可恢复的自动备份。")
         return 0
@@ -1419,7 +2106,7 @@ def cmd_restore(real_ws: str, backup_id: str) -> int:
     with file_lock(ws_dir / "fp.lock"):
         fps = read_json(ws_dir / "fingerprints.json", {})
         st = target.stat()
-        fps[str(target)] = {
+        fps[norm_path_key(str(target))] = {
             "sha256": file_sha256(target),
             "mtime_ns": st.st_mtime_ns,
             "size": st.st_size,
@@ -1498,13 +2185,14 @@ def cmd_clean_undo(real_ws: str) -> int:
 
 def cmd_mute(real_ws: str, recursive: bool = False) -> int:
     cfg_path = get_config_path()
+    ws_key = norm_path_key(real_ws)
     with file_lock(get_state_root() / "config.lock"):
         cfg = load_config()
         key = "muted_recursive_dirs" if recursive else "muted_dirs"
         other_key = "muted_dirs" if recursive else "muted_recursive_dirs"
-        cfg[other_key] = [p for p in cfg[other_key] if os.path.realpath(str(p)) != real_ws]
-        existing = {os.path.realpath(str(p)) for p in cfg[key]}
-        if real_ws not in existing:
+        cfg[other_key] = [p for p in cfg[other_key] if norm_path_key(str(p)) != ws_key]
+        existing = {norm_path_key(str(p)) for p in cfg[key]}
+        if ws_key not in existing:
             cfg[key].append(real_ws)
         write_json_atomic(cfg_path, cfg)
     scope = "及其全部子目录" if recursive else "本体（不影响其下子项目目录）"
@@ -1514,11 +2202,12 @@ def cmd_mute(real_ws: str, recursive: bool = False) -> int:
 
 def cmd_unmute(real_ws: str) -> int:
     cfg_path = get_config_path()
+    ws_key = norm_path_key(real_ws)
     with file_lock(get_state_root() / "config.lock"):
         cfg = load_config()
-        cfg["muted_dirs"] = [p for p in cfg["muted_dirs"] if os.path.realpath(str(p)) != real_ws]
+        cfg["muted_dirs"] = [p for p in cfg["muted_dirs"] if norm_path_key(str(p)) != ws_key]
         cfg["muted_recursive_dirs"] = [
-            p for p in cfg["muted_recursive_dirs"] if os.path.realpath(str(p)) != real_ws
+            p for p in cfg["muted_recursive_dirs"] if norm_path_key(str(p)) != ws_key
         ]
         write_json_atomic(cfg_path, cfg)
     print(f"已恢复跨对话同步: {real_ws}")
@@ -1544,12 +2233,13 @@ def cmd_list_muted() -> int:
 
 
 def main() -> int:
+    configure_stdio_utf8()
     if len(sys.argv) <= 1:
         return run_hook()
 
     parser = argparse.ArgumentParser(description="project-sync-hook CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for cname in ("status", "undo-list", "restore", "clean-undo", "milestone", "clear-locks", "mute", "unmute", "list-muted"):
+    for cname in ("status", "overview", "undo-list", "restore", "clean-undo", "milestone", "clear-locks", "mute", "unmute", "list-muted"):
         p = sub.add_parser(cname)
         if cname != "list-muted":
             p.add_argument("--dir", default=".")
@@ -1566,9 +2256,11 @@ def main() -> int:
     args = parser.parse_args()
     if args.cmd == "list-muted":
         return cmd_list_muted()
-    real_ws = os.path.realpath(args.dir)
+    real_ws = os.path.realpath(uri_to_local_path(args.dir))
     if args.cmd == "status":
         return cmd_status(real_ws)
+    if args.cmd == "overview":
+        return cmd_overview(real_ws)
     if args.cmd == "undo-list":
         return cmd_undo_list(real_ws, args.file)
     if args.cmd == "restore":

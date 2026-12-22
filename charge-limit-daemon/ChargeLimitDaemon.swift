@@ -692,11 +692,14 @@ final class DaemonRunner {
     private var leaveDebounceTargetFireDate: Date?
     private var delayedRecheckTimer: Timer?
     private var secondPowerRecheckTimer: Timer?
+    private var displayDebounceTimer: Timer?
     private var chargingPlistDebounceTimer: Timer?
     private var overrideExpiryTimer: Timer?
     private var dailySanityTimer: Timer?
     private var lastACPowerState: Bool = false
     private var lastACConnectDate: Date?
+    private var isSystemAsleep: Bool = false
+    private var isDisplayAsleep: Bool = false
 
     private var networkStore: SCDynamicStore?
     private var networkRunLoopSource: CFRunLoopSource?
@@ -835,29 +838,80 @@ final class DaemonRunner {
         }
     }
 
+    private func isInDarkWakeOrAsleep() -> Bool {
+        if isSystemAsleep || isDisplayAsleep {
+            return true
+        }
+        return CGDisplayIsAsleep(CGMainDisplayID()) != 0
+    }
+
     private func setupDisplayObserver() {
         let context = Unmanaged.passUnretained(self).toOpaque()
         let callback: CGDisplayReconfigurationCallBack = { _, flags, userInfo in
             guard !flags.contains(.beginConfigurationFlag), let userInfo = userInfo else { return }
             let runner = Unmanaged<DaemonRunner>.fromOpaque(userInfo).takeUnretainedValue()
             DispatchQueue.main.async {
-                runner.evaluateNow(triggerSource: "外接显示器变更")
+                runner.scheduleDisplayChangedEvaluate()
             }
         }
         CGDisplayRegisterReconfigurationCallback(callback, context)
     }
 
+    private func scheduleDisplayChangedEvaluate() {
+        displayDebounceTimer?.invalidate()
+        displayDebounceTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: false) { [weak self] _ in
+            self?.evaluateNow(triggerSource: "外接显示器变更")
+        }
+    }
+
     private func setupWakeObserver() {
-        NSWorkspace.shared.notificationCenter.addObserver(
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.isSystemAsleep = true
+            self.cancelLeaveDebounce()
+            self.delayedRecheckTimer?.invalidate()
+            self.delayedRecheckTimer = nil
+            self.secondPowerRecheckTimer?.invalidate()
+            self.secondPowerRecheckTimer = nil
+            Logger.shared.log("系统进入休眠，暂停离开判定")
+        }
+
+        nc.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             guard let self = self else { return }
+            self.isSystemAsleep = false
+            self.isDisplayAsleep = false
             let delay = TimeInterval(max(1, self.config.recheckAfterWakeSeconds))
-            Logger.shared.log("系统唤醒，\(Int(delay)) 秒后检测环境")
+            Logger.shared.log("系统亮屏唤醒，\(Int(delay)) 秒后检测环境")
             self.scheduleDelayedRecheck(after: delay, reason: "系统唤醒后复核")
             self.scheduleDailySanityTimer()
+        }
+
+        nc.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.isDisplayAsleep = true
+        }
+
+        nc.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.isDisplayAsleep = false
+            self.isSystemAsleep = false
+            self.scheduleDelayedRecheck(after: 3, reason: "屏幕亮起后复核")
         }
     }
 
@@ -940,6 +994,10 @@ final class DaemonRunner {
             guard EnvironmentDetector.isOnACPower() else { return }
             let snapshot = EnvironmentDetector.capture(config: self.config)
             let activeOv = self.activeValidOverride()
+            if !snapshot.isInOffice && activeOv == nil && self.isInDarkWakeOrAsleep() {
+                Logger.shared.log("处于休眠/暗唤醒期间且未命中公司指纹，跳过向 100% 纠偏（等待亮屏唤醒后再复核）")
+                return
+            }
             let expectedTarget: Int
             if activeOv != nil {
                 expectedTarget = 100
@@ -1104,10 +1162,9 @@ final class DaemonRunner {
             return
         }
 
-        // 若已经由系统充电策略变动纠偏或插电二次复核确认当前已在外部物理网络，无需再等长防抖
-        if triggerSource == "系统充电策略变动纠偏" && snapshot.hasOtherPhysicalNetwork {
+        if isInDarkWakeOrAsleep() && activeOverride == nil {
             cancelLeaveDebounce()
-            confirmAwayAndSwitch()
+            Logger.shared.log("处于休眠/暗唤醒或熄屏期间，暂不判定离开公司（触发源：\(triggerSource)）")
             return
         }
 
@@ -1139,6 +1196,10 @@ final class DaemonRunner {
         if snapshot.isInOffice {
             Logger.shared.log("防抖结束前重新命中公司指纹，保持公司策略")
             evaluateNow(triggerSource: "防抖复核命中公司")
+            return
+        }
+        if isInDarkWakeOrAsleep() && activeValidOverride() == nil {
+            Logger.shared.log("防抖结束时系统已休眠/熄屏，暂不判定离开公司")
             return
         }
 

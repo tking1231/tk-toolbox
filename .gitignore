@@ -19,6 +19,8 @@ sources.txt
 
 # 构建产物与临时生成物
 build/
+.build/
+dist/
 *.app/
 *.icns
 *.shortcut
